@@ -1,0 +1,162 @@
+---
+- name: Ansible Linux 运维示例
+  hosts: web
+  become: true
+  gather_facts: true
+
+  # 一次处理一台，某台失败即停止后续机器
+  serial: 1
+  max_fail_percentage: 0
+  any_errors_fatal: true
+
+  vars:
+    app_root: /opt/demo-web
+    app_version: "{{ version | default('1.0.0') }}"
+    release_dir: "{{ app_root }}/releases/{{ app_version }}"
+    app_port: 8080
+
+  tasks:
+    # 批量巡检
+    - name: 获取根分区信息
+      ansible.builtin.set_fact:
+        root_disk: >-
+          {{ ansible_facts.mounts
+             | selectattr('mount', 'equalto', '/')
+             | first }}
+      tags: [inspect]
+
+    - name: 计算主机健康状态
+      ansible.builtin.set_fact:
+        disk_used_pct: >-
+          {{ ((root_disk.size_total - root_disk.size_available)
+              / root_disk.size_total * 100) | round(1) }}
+        memory_used_pct: >-
+          {{ ((ansible_memtotal_mb - ansible_memfree_mb)
+              / ansible_memtotal_mb * 100) | round(1) }}
+        health_status: >-
+          {{ 'CRITICAL'
+             if disk_used_pct | float >= 90
+                or memory_used_pct | float >= 95
+             else 'WARNING'
+             if disk_used_pct | float >= 80
+                or memory_used_pct | float >= 85
+             else 'OK' }}
+      tags: [inspect]
+
+    - name: 创建巡检报告目录
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/../reports"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+      become: false
+      tags: [inspect]
+
+    - name: 输出主机巡检报告
+      ansible.builtin.copy:
+        dest: "{{ playbook_dir }}/../reports/{{ inventory_hostname }}.txt"
+        mode: "0644"
+        content: |
+          host={{ inventory_hostname }}
+          status={{ health_status }}
+          disk={{ disk_used_pct }}%
+          memory={{ memory_used_pct }}%
+          load={{ ansible_facts.loadavg['1m'] }}
+      delegate_to: localhost
+      become: false
+      tags: [inspect]
+
+    # 主机管理
+    - name: 安装基础软件
+      ansible.builtin.package:
+        name:
+          - nginx
+          - chrony
+        state: present
+      tags: [baseline]
+
+    - name: 启动时间同步服务
+      ansible.builtin.service:
+        name: chronyd
+        state: started
+        enabled: true
+      tags: [baseline]
+
+    # 批量部署
+    - name: 创建版本目录
+      ansible.builtin.file:
+        path: "{{ release_dir }}"
+        state: directory
+        mode: "0755"
+      tags: [deploy]
+
+    - name: 发布应用文件
+      ansible.builtin.copy:
+        dest: "{{ release_dir }}/index.html"
+        mode: "0644"
+        content: |
+          <h1>Demo Web</h1>
+          <p>Version: {{ app_version }}</p>
+      tags: [deploy]
+
+    - name: 切换 current 软链接
+      ansible.builtin.file:
+        src: "{{ release_dir }}"
+        dest: "{{ app_root }}/current"
+        state: link
+        force: true
+      tags: [deploy]
+
+    # 配置分发
+    - name: 分发 Nginx 配置
+      ansible.builtin.copy:
+        dest: /etc/nginx/conf.d/demo-web.conf
+        mode: "0644"
+        content: |
+          server {
+              listen {{ app_port }};
+              server_name _;
+              root {{ app_root }}/current;
+
+              location = /health {
+                  default_type text/plain;
+                  return 200 "ok\n";
+              }
+
+              location / {
+                  try_files $uri $uri/ /index.html;
+              }
+          }
+      notify: Reload nginx
+      tags: [config]
+
+    # 健康检查和发布门禁
+    - name: 启动 Nginx
+      ansible.builtin.service:
+        name: nginx
+        state: started
+        enabled: true
+      tags: [deploy, config]
+
+    - name: 应用 Nginx 配置
+      ansible.builtin.meta: flush_handlers
+      tags: [deploy, config]
+
+    - name: 检查应用健康状态
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ app_port }}/health"
+        status_code: 200
+        timeout: 10
+      changed_when: false
+      register: health_check
+      until: health_check.status == 200
+      retries: 3
+      delay: 2
+      tags: [deploy]
+
+  handlers:
+    - name: Reload nginx
+      ansible.builtin.service:
+        name: nginx
+        state: reloaded
+
